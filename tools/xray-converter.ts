@@ -260,6 +260,56 @@ function parseVless(body: string, tag: string): XrayOutbound {
   };
 }
 
+/**
+ * Newer Xray builds (e.g. 26.x) replaced the nested
+ * `settings.vnext` / `settings.servers` layout with flat settings
+ * (`settings.address`, `settings.port`, ...). This helper converts a legacy
+ * outbound object into that flat layout. Outbounds that are already flat (or
+ * not proxy outbounds) are returned unchanged.
+ */
+export function toFlatOutbound(outbound: any): any {
+  if (!outbound || typeof outbound !== 'object') return outbound;
+
+  const protocol = String(outbound.protocol || '').toLowerCase();
+  const settings = outbound.settings || {};
+
+  if (settings.address) {
+    // Already in flat format
+    return outbound;
+  }
+
+  const server: any =
+    (Array.isArray(settings.servers) && settings.servers[0]) ||
+    (Array.isArray(settings.vnext) && settings.vnext[0]) ||
+    null;
+
+  if (!server || !server.address) {
+    return outbound;
+  }
+
+  const flat: any = { ...server };
+
+  if (protocol === 'vless' || protocol === 'vmess') {
+    const primaryUser: any =
+      (Array.isArray(server.users) && server.users[0]) || {};
+
+    flat.id = primaryUser.id;
+
+    if (protocol === 'vless') {
+      flat.encryption = primaryUser.encryption ?? 'none';
+      if (primaryUser.flow) flat.flow = primaryUser.flow;
+    } else {
+      flat.alterId = primaryUser.alterId ?? 0;
+      flat.security = primaryUser.security ?? 'auto';
+    }
+
+    if (primaryUser.level !== undefined) flat.level = primaryUser.level;
+    delete flat.users;
+  }
+
+  return { ...outbound, settings: flat };
+}
+
 function parseTrojan(body: string, tag: string): XrayOutbound {
   const url = new URL(`trojan://${body}`);
   const address = url.hostname;

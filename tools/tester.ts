@@ -2,8 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import http from 'node:http';
 import tls from 'node:tls';
-import { spawn, ChildProcess } from 'node:child_process';
-import { parseUriToOutbound } from './xray-converter.ts';
+import { spawn, execFileSync, ChildProcess } from 'node:child_process';
+import { parseUriToOutbound, toFlatOutbound } from './xray-converter.ts';
 import { countryCodeToEmoji, getCountryName, extractGeoFromRemark, type GeoLocation } from './geo.ts';
 import { loadTesterConfig, type TesterConfig } from './config.ts';
 
@@ -227,6 +227,95 @@ async function fetchIpInfo(proxyPort: number, timeoutMs: number): Promise<GeoLoc
   return null;
 }
 
+/**
+ * Xray changed its outbound settings layout in newer releases: legacy configs
+ * use `settings.vnext` / `settings.servers`, while the new builds expect the
+ * address/port directly on `settings`. Detect which layout the installed
+ * binary accepts once and cache the result per binary path.
+ */
+type OutboundSettingsFormat = 'legacy' | 'flat';
+
+const outboundFormatCache = new Map<string, Promise<OutboundSettingsFormat>>();
+const PROBE_UUID = '11111111-1111-1111-1111-111111111111';
+
+function canXrayLoadConfig(xrayPath: string, outbound: any): boolean {
+  const tmpConfigPath = path.join(
+    '/tmp',
+    `xray-probe-${process.pid}-${Date.now()}-${Math.random().toString(36).substring(2, 6)}.json`
+  );
+
+  try {
+    fs.writeFileSync(
+      tmpConfigPath,
+      JSON.stringify({
+        log: { loglevel: 'none' },
+        inbounds: [],
+        outbounds: [outbound, { protocol: 'freedom', tag: 'direct' }],
+      })
+    );
+
+    execFileSync(xrayPath, ['run', '-test', '-c', tmpConfigPath], {
+      stdio: 'ignore',
+      timeout: 8000,
+      env: {
+        ...process.env,
+        XRAY_LOCATION_ASSET: process.env.XRAY_LOCATION_ASSET || '/home/unreal/.local/share/PattN/bin',
+      },
+    });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    try {
+      if (fs.existsSync(tmpConfigPath)) fs.unlinkSync(tmpConfigPath);
+    } catch {}
+  }
+}
+
+export function detectOutboundSettingsFormat(xrayPath: string): Promise<OutboundSettingsFormat> {
+  const cached = outboundFormatCache.get(xrayPath);
+  if (cached) return cached;
+
+  const detection = (async (): Promise<OutboundSettingsFormat> => {
+    const legacyProbe = {
+      protocol: 'vless',
+      tag: 'probe',
+      settings: {
+        vnext: [
+          {
+            address: '127.0.0.1',
+            port: 1,
+            users: [{ id: PROBE_UUID, encryption: 'none' }],
+          },
+        ],
+      },
+    };
+
+    if (canXrayLoadConfig(xrayPath, legacyProbe)) return 'legacy';
+    if (canXrayLoadConfig(xrayPath, toFlatOutbound(legacyProbe))) return 'flat';
+    return 'legacy';
+  })();
+
+  outboundFormatCache.set(xrayPath, detection);
+  return detection;
+}
+
+/**
+ * Extract the most useful line from a process' stderr so failures are reported
+ * instead of silently turning every node into "DEAD".
+ */
+function lastErrorLine(stderr: string, fallback: string): string {
+  const lines = stderr
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const meaningful = lines.filter((l) =>
+    /fail|error|refus|not set|invalid|denied|cannot|unable|unknown/i.test(l)
+  );
+  const line = meaningful[meaningful.length - 1] || lines[lines.length - 1];
+  return line ? line.slice(0, 300) : fallback;
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
   return new Promise((resolve) => {
     let settled = false;
@@ -316,6 +405,8 @@ async function runOutboundTestWithXray(
   assignedPort: number
 ): Promise<TestResult> {
   const outbounds: any[] = [];
+  const settingsFormat = await detectOutboundSettingsFormat(config.xrayPath);
+  const normalizeOutbound = (o: any) => (settingsFormat === 'flat' ? toFlatOutbound(o) : o);
 
   if (config.chainProxy) {
     const chainOutbound = parseUriToOutbound(config.chainProxy, 'chain-landing');
@@ -324,13 +415,13 @@ async function runOutboundTestWithXray(
       chainOutbound.streamSettings.sockopt = chainOutbound.streamSettings.sockopt || {};
       chainOutbound.streamSettings.sockopt.dialerProxy = 'proxy';
 
-      outbounds.push(chainOutbound);
-      outbounds.push(outbound);
+      outbounds.push(normalizeOutbound(chainOutbound));
+      outbounds.push(normalizeOutbound(outbound));
     } else {
-      outbounds.push(outbound);
+      outbounds.push(normalizeOutbound(outbound));
     }
   } else {
-    outbounds.push(outbound);
+    outbounds.push(normalizeOutbound(outbound));
   }
 
   outbounds.push({ protocol: 'freedom', tag: 'direct' });
@@ -356,6 +447,8 @@ async function runOutboundTestWithXray(
   fs.writeFileSync(tmpConfigPath, JSON.stringify(xrayConfig));
 
   let xrayProcess: ChildProcess | null = null;
+  let stderr = '';
+  let spawnError: Error | null = null;
   try {
     const env = {
       ...process.env,
@@ -364,7 +457,14 @@ async function runOutboundTestWithXray(
 
     xrayProcess = spawn(config.xrayPath, ['run', '-c', tmpConfigPath], {
       env,
-      stdio: 'ignore',
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+
+    xrayProcess.on('error', (err) => {
+      spawnError = err;
+    });
+    xrayProcess.stderr?.on('data', (chunk) => {
+      if (stderr.length < 4096) stderr += chunk.toString();
     });
 
     await new Promise((r) => setTimeout(r, 120));
@@ -378,7 +478,10 @@ async function runOutboundTestWithXray(
         protocol,
         alive: false,
         latencyMs: config.timeoutMs,
-        error: 'Connection timed out or refused',
+        error: lastErrorLine(
+          stderr,
+          spawnError ? `Failed to start xray: ${(spawnError as Error).message}` : 'Connection timed out or refused'
+        ),
         tag: outbound.tag,
       };
     }
@@ -496,9 +599,18 @@ async function runSingleSingboxOutbound(
   fs.writeFileSync(tmpConfigPath, JSON.stringify(sbConfig, null, 2));
 
   let sbProcess: ChildProcess | null = null;
+  let stderr = '';
+  let spawnError: Error | null = null;
   try {
     sbProcess = spawn(config.singboxPath, ['run', '-c', tmpConfigPath], {
-      stdio: 'ignore',
+      stdio: ['ignore', 'ignore', 'pipe'],
+    });
+
+    sbProcess.on('error', (err) => {
+      spawnError = err;
+    });
+    sbProcess.stderr?.on('data', (chunk) => {
+      if (stderr.length < 4096) stderr += chunk.toString();
     });
 
     await new Promise((r) => setTimeout(r, 120));
@@ -512,7 +624,12 @@ async function runSingleSingboxOutbound(
         protocol,
         alive: false,
         latencyMs: config.timeoutMs,
-        error: 'Connection timed out or refused',
+        error: lastErrorLine(
+          stderr,
+          spawnError
+            ? `Failed to start sing-box: ${(spawnError as Error).message}`
+            : 'Connection timed out or refused'
+        ),
         tag: outbound.tag,
       };
     }

@@ -435,6 +435,11 @@ async function runBackgroundTest(
   signal: { aborted: boolean }
 ) {
   const isJson = filename?.endsWith('.json') || content.trim().startsWith('{');
+  const isYaml =
+    filename?.endsWith('.yaml') ||
+    filename?.endsWith('.yml') ||
+    /^proxies\s*:/m.test(content) ||
+    /^proxy-groups\s*:/m.test(content);
   
   const onProgress = (p: any) => {
     activeTest.completed = p.completed;
@@ -452,10 +457,32 @@ async function runBackgroundTest(
     });
   };
 
+  if (isYaml && !isJson) {
+    const error =
+      'تست فایل‌های YAML (Clash/Mihomo) پشتیبانی نمی‌شود. لطفاً از فایل .txt یا .json استفاده کنید.';
+    activeTest.running = false;
+    activeTest.error = error;
+    notifyClients({ type: 'error', error });
+    return;
+  }
+
   if (isJson) {
     try {
       const parsed = JSON.parse(content);
-      const isSingbox = Boolean(parsed.outbounds || parsed.inbounds || parsed.route);
+      const parsedOutbounds = Array.isArray(parsed.outbounds) ? parsed.outbounds : [];
+      const hasXrayOutbounds = parsedOutbounds.some(
+        (o: any) => o && typeof o === 'object' && typeof o.protocol === 'string'
+      );
+      const hasSingboxOutbounds = parsedOutbounds.some(
+        (o: any) =>
+          o && typeof o === 'object' && typeof o.type === 'string' && typeof o.protocol !== 'string'
+      );
+      // Previously any config containing `outbounds`/`inbounds`/`route` was
+      // treated as sing-box, which misclassified Xray configs and tested zero
+      // proxies. Detect based on the actual outbound shape instead.
+      const isSingbox =
+        hasSingboxOutbounds ||
+        (!hasXrayOutbounds && Boolean(parsed.route || parsed.experimental));
       
       notifyClients({ type: 'start', format: 'json', file: filename });
       
@@ -500,6 +527,14 @@ async function runBackgroundTest(
 
   activeTest.total = lines.length;
   notifyClients({ type: 'start', format: 'txt', total: lines.length, file: filename });
+
+  if (lines.length === 0) {
+    const error = 'هیچ نود معتبری (URI) در فایل پیدا نشد.';
+    activeTest.running = false;
+    activeTest.error = error;
+    notifyClients({ type: 'error', error });
+    return;
+  }
 
   const results = await curateNodes(lines, config, onProgress, signal);
 
